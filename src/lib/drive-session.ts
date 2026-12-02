@@ -1,4 +1,5 @@
 import { setDriverBodyShown } from "@/lib/render/driver-figure";
+import { installResearchBridge, researchEnabled } from "@/lib/research/bridge";
 import * as THREE from "three";
 import { SpotterEngine } from "@/lib/sim/spotter";
 import { text as tx } from "@/lib/text";
@@ -55,7 +56,7 @@ import { applyCircuitNightLights, circuitNightSpec } from "@/lib/render/circuit-
 import { FlashTimer, HeadlightButton } from "@/lib/input/headlight-button";
 import { lightCarByLamps, prepareCarForLamps } from "@/lib/render/car-lamp-light";
 import { createOpponentBeams, MAX_BEAMS, type OpponentBeams } from "@/lib/render/opponent-beams";
-import { sameConditions, type SessionConditions } from "@/lib/sim/weather";
+import { DEFAULT_SESSION_CONDITIONS, sameConditions, type SessionConditions } from "@/lib/sim/weather";
 import { SteeringWheelDisplay } from "@/lib/render/steering-display";
 import { PortedWheelDash } from "@/lib/render/ported-wheel-dash";
 import { revRangeFor, SHIFT_BEEP_BELOW_LIMITER_RPM } from "@/lib/sim/rev-range";
@@ -182,6 +183,7 @@ import { steeringAssistSettings } from "@/lib/sim/steering-assist";
 import { applyTimeTrial, lowestFuelSetup, timeTrialRealism, type TimeTrialRules } from "@/lib/sim/time-trial";
 import { axleSlipFromTelemetry, createAxleSlipSample } from "@/lib/sim/tyre-slip";
 import { clampFov, DEFAULT_KEYBOARD_TUNING, type PlayerSettings } from "@/lib/settings/player-settings";
+import { FULL_REALISM } from '@/lib/sim/sim-realism';
 import { sharedMusic, type NowPlaying } from "@/lib/audio/bgm-controller";
 import { MusicDirector } from "@/lib/audio/music-director";
 import { noteDrivingFrame, noteDrivingInput, noteFrameGraphics } from "@/lib/render/frame-stats";
@@ -563,6 +565,7 @@ export interface DriveSessionHost {
   settings: PlayerSettings;
   /** Optional ref to the DOM-pooled overhead nameplate overlay, updated directly in the render loop */
   nameplatesRef?: { readonly current: OverheadNameplatesSink | null };
+  onResearchStart?: () => void;
 }
 
 /**
@@ -733,6 +736,13 @@ export class DriveSession {
   readonly preRaceShow: PreRaceShowDirector;
 
   constructor(container: HTMLDivElement, host: DriveSessionHost) {
+    const researchMode = researchEnabled();
+    let researchActive = false;
+    let researchFrame: { action: [number, number]; dt: number; draw: boolean } | null = null;
+    let researchNowMs = 0;
+    let researchLap: Pick<LapSummaryData, 'valid' | 'autopilot' | 'lapTimeMs' | 'sectorTimesMs' | 'lapNumber'> | null = null;
+    let researchGraphicsPlan: unknown = null;
+    const researchCanvas = researchMode ? document.createElement('canvas') : null;
     const {
       car: initialCar,
       cycleCamera,
@@ -1223,7 +1233,7 @@ export class DriveSession {
      * steering wheel's races run on the page, and so does everything where a worker cannot be started.
      */
     let simWorker: ReturnType<typeof startSimWorker> | null = null;
-    if (simMode() === "worker") {
+    if (!researchMode && simMode() === "worker") {
       try {
         simWorker = startSimWorker();
       } catch (reason) {
@@ -1285,10 +1295,10 @@ export class DriveSession {
 
       // Capture the car's defaults first, then apply its saved tyre setup (if any)
       const tyreDefaults = car.getTyreSetup();
-      const initialTyreSetup = loadTyreSetup(vehicle) ?? tyreDefaults;
+      const initialTyreSetup = researchActive ? tyreDefaults : loadTyreSetup(vehicle) ?? tyreDefaults;
       car.setTyreSetup(initialTyreSetup);
       // and its garage chassis setup (clamped to this car's own setup sheet)
-      const chassis = clampChassisToCarSheet(vehicle, loadChassisSetup(vehicle));
+      const chassis = clampChassisToCarSheet(vehicle, researchActive ? DEFAULT_CHASSIS_SETUP : loadChassisSetup(vehicle));
       car.applyChassisSetup?.(chassis);
       carSetup = { tireCompound: car.tireCompound, tyreSetup: initialTyreSetup, defaultTyreSetup: tyreDefaults, chassisSetup: chassis };
       return car;
@@ -2011,6 +2021,7 @@ export class DriveSession {
       const opts = planOpts(g);
       const level = g.autoQuality ? governor.level : 0;
       const plan = level > 0 ? planAt(g.quality, g.renderScale, level, opts) : presetPlan(g.quality, g.renderScale, opts);
+      researchGraphicsPlan = plan;
       applyGraphicsQuality(renderer, postFx, env, plan);
       venueNight?.setQuality(g.quality);
       visualFx.setGraphicsQuality(g.quality);
@@ -2049,6 +2060,7 @@ export class DriveSession {
     };
     setDriverBodyShown(settings.graphics.driverBody);
     this.applySettings = (next) => {
+      if (researchActive) return;
       const prev = settings;
       if (disposed || next === prev) return;
       settings = next;
@@ -2380,6 +2392,7 @@ export class DriveSession {
     window.addEventListener("contextmenu", onFreeCamContextMenu);
 
     const onKeyDown = (e: KeyboardEvent) => {
+      if (researchActive) return;
       const isRangeInput = e.target instanceof HTMLInputElement && e.target.type === "range";
       if (
         (!isRangeInput && e.target instanceof HTMLInputElement) ||
@@ -2593,6 +2606,7 @@ export class DriveSession {
     };
     /** Every one-shot driving action, from the keyboard, a pad or the touch pads */
     const runAction = (action: DriveAction) => {
+      if (researchActive) return;
       switch (action) {
         case "shiftUp":
           heldKeys.shiftUp = true;
@@ -2677,6 +2691,7 @@ export class DriveSession {
     };
 
     const onKeyUp = (e: KeyboardEvent) => {
+      if (researchActive) return;
       physicalKeys.keyUp(e.code);
       if (
         e.target instanceof HTMLInputElement ||
@@ -3443,20 +3458,21 @@ export class DriveSession {
     checkAssets();
 
     const animate = (nowMs: number) => {
+      if (researchActive && !researchFrame) return;
       // Dev: a frame that took far longer than a frame is a stall worth knowing about (shader compiles, uploads, builds)
       if (process.env.NODE_ENV !== "production" && lastTimeMs > 0 && nowMs - lastTimeMs > 120 && appPhaseNow !== "loading") {
         console.info(`[load] long frame: ${(nowMs - lastTimeMs).toFixed(0)} ms (${appPhaseNow})`);
       }
       // A hitch (GC, shader compile, a slow commit) is caught up in full, up to a quarter second, so the car never
       // drops into slow motion; a longer stall (hidden tab, debugger) is not
-      const dtSeconds = Math.min((nowMs - lastTimeMs) / 1000, MAX_FRAME_CATCH_UP_S);
+      const dtSeconds = researchFrame ? researchFrame.dt : Math.min((nowMs - lastTimeMs) / 1000, MAX_FRAME_CATCH_UP_S);
       displayRate.add(nowMs - lastTimeMs);
       lastTimeMs = nowMs;
       frameWallMs = performance.timeOrigin + nowMs;
       // The frame-rate cap: this frame draws, or only runs input, the simulation, the network and the laps. The
       // drawing catches up with the time since the last drawn frame. Never in a headset, which sets its own rate. With
       // the GPU context lost nothing is drawn at all.
-      const draw = !gpuLost && (renderer.xr.isPresenting || pacer.shouldDraw(nowMs));
+      const draw = !gpuLost && (researchFrame ? researchFrame.draw : renderer.xr.isPresenting || pacer.shouldDraw(nowMs));
       pendingDrawS += dtSeconds;
       const drawDtS = draw ? pendingDrawS : 0;
       const drawIntervalMs = draw ? nowMs - lastDrawMs : 0;
@@ -3471,7 +3487,7 @@ export class DriveSession {
       // assist every frame (also when centred: it self-aligns); other devices (wheels) drive the
       // rack directly.
       // Read every frame (also in menus / paused) so button edges never fire on a stale press
-      const pads = connectedPads();
+      const pads = researchActive ? [] : connectedPads();
       // Gyro steering: the DualSense's or DualShock 4's lean, tracked at the pad's own report rate (gyro-source.ts). The
       // reader asks for the pad that steers, which gets its own lean, never another Sony pad's
       const gyroSettings = settings.dualSense;
@@ -3485,7 +3501,7 @@ export class DriveSession {
       // The headset's hand controllers drive as a pad of their own, after any pad plugged in (vr/xr-pad.ts)
       const vrPad = vr.readPad();
       const device = deviceInput.read(vrPad ? [...pads, vrPad] : pads, settings, dtSeconds, vehicleNow, gyroSteer);
-      const appPhase = appPhaseNow;
+      const appPhase = researchActive ? 'driving' : appPhaseNow;
       const inMenu = appPhase !== "driving";
       // Only the title screen counts its idle time: back on it from anywhere else, the clock starts over
       const menuIdleMs = menuIdle.idleMs(nowMs, pads);
@@ -3533,9 +3549,9 @@ export class DriveSession {
       // The pause menu, the seat panel or a lost GPU context: the car waits
       // The career's pre-race show holds the car too: the physics, the lights and the qualifying clock wait under it
       const showHold = preRaceShow.playing;
-      const pauseHold = this.snapshot.paused || this.snapshot.seatPanel || gpuLost;
+      const pauseHold = researchActive ? gpuLost : this.snapshot.paused || this.snapshot.seatPanel || gpuLost;
       const frozen = pauseHold || showHold;
-      const driving = !inMenu && !frozen && !replaying && !device.wheelLost;
+      const driving = !inMenu && !frozen && !replaying && (researchActive || !device.wheelLost);
       // Handed back: the driving keys still down hold from this frame, not from the browser's first key repeat
       if (frozenLastFrame && !frozen && driving && !podium.playing) restoreHeldKeys();
       frozenLastFrame = frozen;
@@ -3830,6 +3846,13 @@ export class DriveSession {
         clutchBound,
         ...(clutchPedal > 0 ? { clutch: clutchPedal } : {}),
       };
+      if (researchFrame) {
+        const [steer, pedal] = researchFrame.action;
+        Object.assign(inputs, { analogSteer: steer, throttle: Math.max(0, pedal), brake: Math.max(0, -pedal),
+          steerRim: false, kbSteer: 0, padSteer: undefined, steerLeft: 0, steerRight: 0,
+          manualOverride: false, overtake: false, toggleXMode: false, shiftUp: false, shiftDown: false,
+          neutral: false, selectGear: undefined, clutch: undefined, clutchBound: false });
+      }
       heldKeys.toggleX = false;
       heldKeys.overtake = false;
       heldKeys.shiftUp = false;
@@ -3874,7 +3897,7 @@ export class DriveSession {
       const mpFrozen = mpFrame !== null && mpFrame.phase !== "racing";
       // polish:B on the player's flag (last frame's status, of this run) the cool-down takes the car
       const coolStatus = physics.telemetry.runId === runId ? physics.telemetry.race : undefined;
-      coolDown.update(
+      if (!researchActive) coolDown.update(
         physics,
         {
           finished: raceNow().kind !== "practice" && coolStatus?.phase === "finished",
@@ -3976,13 +3999,13 @@ export class DriveSession {
             : undefined;
         if (!coolDown.active) pitStop.filterInputs(inputs, Math.abs(physics.vxMs), effectiveLimiterMs);
         physics.speedLimiterMs = effectiveLimiterMs;
-        if (raceInWorker || (!aiField?.playerFrozen && !mpFrozen) || gridHeld) physics.step(dtSeconds, coolDown.active ? coolDown.inputs() : inputs);
+        if (raceInWorker || (!aiField?.playerFrozen && !mpFrozen) || gridHeld) physics.step(dtSeconds, !researchActive && coolDown.active ? coolDown.inputs() : inputs);
         aiField?.update(dtSeconds);
         if (sessionPerf) frameSimMs = performance.now() - simStartMs;
         startupMonitor?.end("sim");
         // A hill climb: off the end of its road, or stopped past the finish, the car goes back to the start line
         const p2p = track.pointToPoint;
-        if (p2p && raceNow().kind === "practice") {
+        if (!researchActive && p2p && raceNow().kind === "practice") {
           runEnd.holdS = Math.max(0, runEnd.holdS - dtSeconds);
           const s = physics.sMeters;
           const pastFinish = s > p2p.finishS && s <= p2p.endS;
@@ -4498,7 +4521,7 @@ export class DriveSession {
           // Put out (a big hit, a wheel torn off): a moment to see it, then a flying lap with the car repaired, as the
           // restart key gives in practice
           practiceWreckS = soloDamage.terminal ? practiceWreckS + dtSeconds : 0;
-          if (practiceWreckS >= PRACTICE_WRECK_HOLD_S) {
+          if (!researchActive && practiceWreckS >= PRACTICE_WRECK_HOLD_S) {
             practiceWreckS = 0;
             queueMicrotask(() => this.restartFlyingLap());
           }
@@ -4767,7 +4790,7 @@ export class DriveSession {
         } else {
           renderCarPos
             .copy(carVelocityWorld)
-            .multiplyScalar(physics.renderLeadS ?? 0)
+            .multiplyScalar(researchActive ? 0 : physics.renderLeadS ?? 0)
             .add(physics.worldPosition);
         }
         carRig.root.position.copy(renderCarPos);
@@ -5599,6 +5622,86 @@ export class DriveSession {
       sessionPerf.frame(nowMs, lastDrawMs === nowMs, phase, performance.now() - startMs, frameSimMs);
     };
     // setAnimationLoop runs on window rAF normally and on the headset's frame loop in VR
+    if (researchMode) {
+      this.onLapCompleted(summary => {
+        researchLap = { valid: summary.valid, autopilot: summary.autopilot, lapTimeMs: summary.lapTimeMs,
+          sectorTimesMs: summary.sectorTimesMs.slice() as [number, number, number], lapNumber: summary.lapNumber };
+      });
+      installResearchBridge({
+        track, trackId, carId: () => carIdNow, car: () => physics,
+        nativeLap: () => researchLap,
+        fidelity: () => ({
+          original_car_mesh_loaded: Boolean(carRig.getLc26Body()), original_track_mesh_loaded: Boolean(trackRoot),
+          procedural_fallback_visible: scene.getObjectByName('FallbackProceduralGroup')?.visible ?? null,
+          authored_track_children: scene.getObjectByName('CircuitGlbGroup')?.children.length ?? 0,
+          canvas_width: renderer.domElement.width, canvas_height: renderer.domElement.height,
+          pixel_ratio: renderer.getPixelRatio(), configured_graphics: settings.graphics, effective_graphics_plan: researchGraphicsPlan,
+          actual_car_id: carRigCar, actual_track_id: trackId, actual_main_thread: !simHost && !simWorker,
+          driving_setup: { assistPreset: physics.assistPreset, gamepadAssistEnabled: physics.gamepadAssistEnabled,
+            autoGearbox: physics.autoGearbox, autoClutch: physics.autoClutch, autoOvertake: physics.autoOvertake,
+            realism: settings.realism, tireCompound: physics.tireCompound, tyreSetup: physics.getTyreSetup(),
+            chassisSetup: this.snapshot.chassisSetup, fuelKg: physics.telemetry.fuelKg, inputDevice: settings.device },
+          racing_line_visible: builtCircuit.racingLineMesh.visible,
+          webgl_renderer: rendererName(renderer.getContext()),
+        }),
+        ready: () => this.snapshot.assetsReady && Boolean(trackRoot) && Boolean(carRig.getLc26Body())
+          && scene.getObjectByName('FallbackProceduralGroup')?.visible === false
+          && (scene.getObjectByName('CircuitGlbGroup')?.children.length ?? 0) > 0
+          && !gpuLost && !assetProgress.get().tasks.some(task => task.status === 'failed'),
+        reset: (seed, speed) => {
+          if (simHost || simWorker) throw new Error('Research mode requires main-thread physics');
+          researchActive = true;
+          renderer.setAnimationLoop(null);
+          this.exitReplay();
+          this.setRace({ kind: 'practice' });
+          coolDown.end(physics);
+          this.resetRun('restart');
+          releaseHeldKeys();
+          onWindowBlur();
+          wheelLostPending = false;
+          researchLap = null;
+          trackEnv.setConditions({ ...DEFAULT_SESSION_CONDITIONS, seed, timeScale: 0 });
+          trackEnv.setSimRealism(FULL_REALISM);
+          env.setCloudSeed(seed);
+          settings = { ...settings, device: 'keyboard', camera: 'tv_pod', cameraNudges: {}, cockpitFovDeg: null,
+            mouseSteer: false, realism: 'full', practiceDamage: 'off', racingLine: false, gamepadAssist: false,
+            assistPreset: 'semi_pro', autoGearbox: true, autoClutch: true, autoOvertake: false,
+            ghost: false, profile: { ...settings.profile, autoUpload: false },
+            graphics: { ...settings.graphics, quality: 'high', autoQuality: false, renderScale: 1 } };
+          this.applyGraphics();
+          physics = createCar(vehicleNow, null);
+          physics.aiAutopilot = false;
+          physics.aiSelfRecovery = false;
+          physics.aiSpeedCapMs = 25;
+          physics.aiPaceScale = 0.6;
+          const researchCar = physics as typeof physics & { researchResetToFlyingStart(speed: number): void };
+          researchCar.researchResetToFlyingStart(speed);
+          this.publish({ ...carSetup, paused: false, seatPanel: false });
+          this.setPhase('driving');
+          host.onResearchStart?.();
+          this.setCameraOverride('tv_pod');
+          cameraRig.reset();
+          researchNowMs = lastTimeMs = lastDrawMs = 0;
+          lastSkyMs = lastWeatherHudMs = -Infinity;
+          pendingDrawS = 0;
+          builtCircuit.racingLineMesh.visible = false;
+        },
+        frame: (action, dt, draw) => {
+          researchFrame = { action, dt, draw };
+          try {
+            researchNowMs += dt * 1000;
+            animate(researchNowMs);
+            if (draw && researchCanvas) {
+              researchCanvas.width = renderer.domElement.width;
+              researchCanvas.height = renderer.domElement.height;
+              researchCanvas.getContext('2d')!.drawImage(renderer.domElement, 0, 0);
+            }
+          } finally { researchFrame = null; }
+        },
+        capture: () => researchCanvas!, camera: () => cameraOverride ?? settings.camera ?? DEFAULT_DRIVING_CAMERA,
+        setCamera: mode => { this.setCameraOverride(mode); cameraRig.reset(); },
+      });
+    }
     renderer.setAnimationLoop(sessionPerf ? timedAnimate : animate);
 
     this.teardown = () => {

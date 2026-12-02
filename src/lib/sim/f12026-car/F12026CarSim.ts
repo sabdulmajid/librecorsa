@@ -1299,6 +1299,23 @@ const _v = new THREE.Vector3();
 const _qInv = new THREE.Quaternion();
 
 export class F12026CarSim implements SimulatorCar {
+  /** Opt-in research guard. Normal game recovery is unchanged by default. */
+  public disableAutoRecovery = false;
+  public researchPhysicsTicks = 0;
+  public get researchPhysicsTimeMs(): number { return this.simTimeMs; }
+  public researchAppliedControl = { steer: 0, throttle: 0, brake: 0, ignitionCut: 1 };
+  /** Keep the native flying-start/out-lap timing rules, with a declared rolling speed. */
+  public researchResetToFlyingStart(speed: number): void {
+    this.resetToStartGrid(true);
+    this.placeAt(this.s, this.lateral, speed);
+    this.afterPlacement();
+  }
+  /** Native planner suggestion only; the external bridge holds it through the normal driver path. */
+  public researchActionSuggestion(dt: number): [number, number] {
+    if (this.aiAutopilot) throw new Error('Reference suggestions require external driver mode');
+    const cmd = this.autopilot(dt, true);
+    return [clamp(cmd.steer, -1, 1), clamp(cmd.throttle - cmd.brake, -1, 1)];
+  }
   public readonly vehicle: VehiclePhysics;
   public readonly config: CarPhysicsConfig;
   public readonly telemetry: CarTelemetry;
@@ -2464,6 +2481,7 @@ export class F12026CarSim implements SimulatorCar {
     this.vehicle.resetLapEnergy();
     if (!flyingStart) this.vehicle.armStandingStart();
     this.simTimeMs = 0;
+    this.researchPhysicsTicks = 0;
     this.lapStartMs = 0;
     this.sectorStartMs = 0;
     this.lapValid = true;
@@ -2711,8 +2729,10 @@ export class F12026CarSim implements SimulatorCar {
       };
       // A car whose state has blown up hands back a non-finite command: the rack must not keep it past the rescue
       this.steerCmd = Number.isFinite(vin.steer) ? vin.steer : 0;
+      this.researchAppliedControl = { steer: vin.steer, throttle: vin.throttle, brake: vin.brake, ignitionCut: vin.ignitionCut ?? 1 };
       _v.copy(v.velocity);
       v.step(CONTROL_DT_S, vin);
+      this.researchPhysicsTicks += Math.round(v.lastStepTimeS / 0.002);
       // Barrier contact this tick, while moving: every fixed step is counted, not only a frame's last
       if (v.telemetry.wallContact && v.velocity.length() > WALL_CONTACT_MIN_SPEED_MS) this.wallContactS += v.lastStepTimeS;
       this.updateBrakes(CONTROL_DT_S);
@@ -2764,7 +2784,7 @@ export class F12026CarSim implements SimulatorCar {
       }
     }
     this.simTimeMs += steppedS * 1000;
-    if (this.recoverIfLost()) return this.telemetry;
+    if (!this.disableAutoRecovery && this.recoverIfLost()) return this.telemetry;
     if (this.aiAutopilot && this.aiSelfRecovery && !held && this.aiSpeedCapMs >= 2) this.recoverIfStuck(steppedS);
     else this.stuckS = 0;
     this.wheelRotationRad = (this.wheelRotationRad + 0.5 * (v.wheels[2].omega + v.wheels[3].omega) * steppedS) % (Math.PI * 2);
@@ -3018,7 +3038,7 @@ export class F12026CarSim implements SimulatorCar {
    * speed), the pedals through the car's own TC and 4-channel ABS at the semi-pro dials.
    * Opens DRS on full throttle when it is available.
    */
-  private autopilot(h: number): {
+  private autopilot(h: number, recommendationOnly = false): {
     throttle: number;
     ignitionCut: number;
     brake: number;
@@ -3028,7 +3048,11 @@ export class F12026CarSim implements SimulatorCar {
     clutch?: number;
   } {
     // The player's steering assist holds nothing while the autopilot drives, so a hand-back starts from centre
-    this.steeringAssist.reset();
+    if (!recommendationOnly) this.steeringAssist.reset();
+    // A recommendation may update planner integrators, but must not touch the player's TC/ABS or steering state.
+    const applyAids = (throttle: number, brake: number) => recommendationOnly
+      ? { throttle, brake, ignitionCut: 1, brakeWheelScale: [1, 1, 1, 1] as const }
+      : this.electronicAids(throttle, brake, h, this.autopilotDials());
     const v = this.vehicle;
     const L = this.track.totalLengthM;
     const speed = v.speedMs;
@@ -3182,7 +3206,7 @@ export class F12026CarSim implements SimulatorCar {
       this.apLaunchEngage = 0;
       this.apPedal = 0;
       this.apThrottle = 0;
-      const aids = this.electronicAids(this.aiPreRevThrottle(), 1, h, this.autopilotDials());
+      const aids = applyAids(this.aiPreRevThrottle(), 1);
       return {
         ...aids,
         steer: 0,
@@ -3248,12 +3272,10 @@ export class F12026CarSim implements SimulatorCar {
     }
     // The car's own TC and per-wheel ABS: a lock-up of the unloaded inside front no longer takes the brakes off all
     // four wheels (the car then ran into the corner 20-25 km/h hot), nor inside-rear wheelspin the whole throttle
-    const aids = this.electronicAids(
+    const aids = applyAids(
       throttle,
       // understeering on the brakes: ease off so the fronts have grip left to turn with
-      Math.max(0, -pedal) * (frontsSaturated ? 0.5 : 1) * rearCut,
-      h,
-      this.autopilotDials()
+      Math.max(0, -pedal) * (frontsSaturated ? 0.5 : 1) * rearCut
     );
     return {
       ...aids,

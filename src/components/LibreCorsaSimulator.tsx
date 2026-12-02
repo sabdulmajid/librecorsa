@@ -18,6 +18,7 @@ import { type ChassisSetup, saveChassisSetup } from "@/lib/sim/car-setup";
 import { TrackEnvironment } from "@/lib/sim/track-environment";
 import { installErrorLog } from "@/lib/diagnostics/error-log";
 import { collectReportFacts } from "@/lib/diagnostics/report-facts";
+import { researchEnabled } from '@/lib/research/bridge';
 import type { ReportFacts } from "@/lib/diagnostics/report-details";
 import { carMaker, circuitMaker } from "@/lib/modders";
 import { isStoreBuild } from "@/lib/store-mode";
@@ -1252,6 +1253,7 @@ export const LibreCorsaSimulator: React.FC<LibreCorsaSimulatorProps> = ({ trackI
 
   const onLapCompleted = useCallback(
     (summary: LapSummaryData, recording: LapRecording) => {
+      if (researchEnabled()) return;
       // Any lap can be analysed, a cut one too; the reference best is the saved one (refreshLeaderboard, after a save)
       if (recording.data.length > 0) {
         // The driver's totals (driver-stats.ts): the lap's distance
@@ -1864,6 +1866,7 @@ export const LibreCorsaSimulator: React.FC<LibreCorsaSimulatorProps> = ({ trackI
         // The save itself, read here as well as below: the state still holds the prerendered defaults at this point
         settings: loadPlayerSettings(),
         nameplatesRef,
+        onResearchStart: () => { setLoadingVisible(false); phaseRef.current = 'driving'; setPhaseState('driving'); },
       });
     } catch (err) {
       // No WebGL for this page (switched off, or refused after a GPU reset): say so rather than the error screen
@@ -2345,7 +2348,7 @@ export const LibreCorsaSimulator: React.FC<LibreCorsaSimulatorProps> = ({ trackI
   isMpHostRef.current = isMpHost;
   // polish:E the anonymous usage counter: what is driven, where, in which mode, for how long (nothing per player)
   useUsageCounter({
-    driving: phase === "driving",
+    driving: phase === "driving" && !researchEnabled(),
     paused,
     trackId,
     vehicle: vehicleModel,
