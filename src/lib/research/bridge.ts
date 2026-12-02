@@ -8,6 +8,14 @@ export function researchEnabled(): boolean {
 }
 
 type Action = [number, number];
+/** Split labels apply to this research experiment, not to the normal game's track registry. */
+const TRACK_PROFILES = {
+  rwanda_official_short: { venue_id: 'rwanda_official', layout_id: 'rwanda_official_short', split: 'train', native_reference_allowed: true },
+  spielberg_inner: { venue_id: 'spielberg', layout_id: 'spielberg_inner', split: 'test', native_reference_allowed: false },
+} as const;
+const trackProfile = (trackId: string) => Object.hasOwn(TRACK_PROFILES, trackId)
+  ? { ...TRACK_PROFILES[trackId as keyof typeof TRACK_PROFILES] } : null;
+
 type ResearchCar = SimulatorCar & {
   disableAutoRecovery: boolean;
   researchActionSuggestion: (dt: number) => Action;
@@ -61,6 +69,7 @@ export function installResearchBridge(hooks: ResearchHooks) {
         yaw_rate: c.yawRateRadS, requested_action: requested.slice() },
       reward, terminated, truncated, image: image(),
       info: { environment: 'actual_librecorsa_drive_session_v1', track_id: hooks.trackId, vehicle: hooks.carId(),
+        track_profile: trackProfile(hooks.trackId), assets_ready: hooks.ready(),
         track_length_m: hooks.track.totalLengthM, mode, controller_kind: mode === 'agent' ? 'external_agent' : 'native_planner_reference',
         teacher_enabled: mode === 'native_reference', ai_autopilot: c.aiAutopilot,
         teacher_recommendations_allowed: mode === 'native_reference', native_ai_execution_enabled: c.aiAutopilot,
@@ -89,7 +98,9 @@ export function installResearchBridge(hooks: ResearchHooks) {
     get active() { return active; },
     reset(params: { seed?: number; initial_speed_mps?: number; max_steps?: number; mode?: 'agent' | 'native_reference' } = {}) {
       if (!hooks.ready()) throw new Error('Actual game assets are not ready');
-      if (hooks.carId() !== 'lc26' || hooks.trackId !== 'rwanda_official_short') throw new Error('Initial profile requires bundled LC26 and RISE Short');
+      const profile = trackProfile(hooks.trackId);
+      if (hooks.carId() !== 'lc26' || !profile) throw new Error('Research profile requires LC26 on RISE Short or Spielberg Inner');
+      if (params.mode === 'native_reference' && !profile.native_reference_allowed) throw new Error('Native reference mode is disabled for the held-out test venue');
       seed = params.seed ?? 0; initialSpeed = params.initial_speed_mps ?? 5; maxSteps = params.max_steps ?? 30000;
       mode = params.mode ?? 'agent';
       if (!Number.isSafeInteger(seed) || !Number.isSafeInteger(maxSteps) || maxSteps < 1 || maxSteps > 100000) throw new Error('Invalid seed or max_steps');

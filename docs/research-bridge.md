@@ -56,3 +56,25 @@ On macOS the scripts default to the installed Google Chrome path. On Linux set `
 The smoke checks idle time, 20 native ticks per action, repeatable physical reset, camera capture without physics, agent/teacher separation, cached recommendations and matched physical results with or without a teacher query. The reference script saves a labelled native-reference trace and uses the actual game lap validator. It is a pipeline test, not learned driving evidence. Fixed-step physical repeatability was measured in one Chrome/runtime combination; cross-browser pixel identity is not claimed.
 
 Keep `NEXT_PUBLIC_ONLINE_API=''` when building or serving research sessions. Research mode also skips lap upload callbacks and usage counting. Use a fresh browser context, inspect network logs, and verify that no leaderboard, live-heartbeat or usage requests occur.
+
+## Held-out built-in venue
+
+The separate test profile is LC26 on Red Bull Ring — Inner (`spielberg_inner`). `info.track_profile` identifies the venue, layout and experiment split. RISE Short is `split:'train'`. Spielberg Inner is `split:'test'`, and its reset rejects `mode:'native_reference'`. Only the frozen actor evaluation may drive the test profile. The readiness check below does not drive it or save camera images.
+
+The game already supports this venue through `src/lib/venue-models.ts`. Place these original hosted files under the same paths in the private app checkout:
+
+| Path under `public/` | SHA-256 |
+| --- | --- |
+| `tracks/spielberg_inner/track_data.json` | `ceef64e2f4e431223e5827453b3f6bc4e02a39983f0836500e15c62b8c947b76` |
+| `tracks/spielberg/spielberg.shared.1502e47b.glb` | `9fbd960f93d449698da11cb5762529cdfe722e9c12cab5cefa78ccf83f4b3065` |
+| `tracks/spielberg_inner/spielberg_inner.layout.1502e47b.glb` | `d7fcb32c72a8c6f7b7431755a509eafbf541a5128f8d2449da3bee0375338395` |
+
+The source URL for each file is `https://librecorsa.org/` plus its listed path. These assets have separate terms. The upstream credit says “Used with permission.” Keep them outside public source control. Do not substitute a full model from another source or accept the procedural fallback.
+
+Start a separate app instance with `NEXT_PUBLIC_HOSTED_CONTENT=1 NEXT_PUBLIC_ONLINE_API='' npm run dev -- --hostname 127.0.0.1 --port 3016`. Then run:
+
+```sh
+CORSA_CHROME_PATH=/path/to/chrome node scripts/research/heldout-load.mjs
+```
+
+This check verifies the local file hashes, original loader requests, authored car and track readiness, hidden procedural fallback, main-thread mode and zero action ticks. It first verifies that a native-reference reset fails before episode activation. It then resets once in agent mode to apply the fixed T-cam/High profile, but returns only selected metadata from the page. It never calls the teacher, `step`, `capture` or `state`; it does not export the reset image. Its report is an asset-loading check, not held-out driving evidence.
