@@ -1,6 +1,7 @@
 import { chromium } from 'playwright-core';
 import fs from 'node:fs/promises';
 import assert from 'node:assert/strict';
+import sharp from 'sharp';
 const output = process.env.RESEARCH_OUTPUT || 'artifacts/research-smoke';
 await fs.mkdir(output, { recursive: true });
 const browser = await chromium.launch({ executablePath: process.env.CORSA_CHROME_PATH || (process.platform === 'darwin' ? '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome' : undefined), headless: true, args: process.platform === 'darwin' ? ['--enable-gpu', '--use-angle=metal'] : ['--enable-gpu'] });
@@ -16,8 +17,15 @@ try {
   const call = (method, value) => page.evaluate(({ method, value }) => window.__librecorsaResearch[method](value), { method, value });
   const a0 = await call('reset', { seed: 0, mode: 'agent', initial_speed_mps: 5, max_steps: 100 });
   assert.equal(a0.info.camera, 'tv_pod');
+  assert.deepEqual(a0.info.fidelity.sky, { physical_sky_exists: true, atmosphere_ready: true,
+    blue_noise_ready: true, physical_sky_showing: true, cloud_seed: 0 });
   console.log(JSON.stringify({ reset: a0.state, fidelity: a0.info.fidelity }));
   await fs.writeFile(`${output}/tv-pod.png`, Buffer.from((await call('capture')).png_data_url.split(',')[1], 'base64'));
+  const skyMean = async png => {
+    const crop = await sharp(png).extract({ left: 160, top: 20, width: 400, height: 100 }).removeAlpha().toBuffer();
+    return (await sharp(crop).stats()).channels.map(x => x.mean);
+  };
+  const initialSky = await skyMean(await fs.readFile(`${output}/tv-pod.png`));
   await new Promise(resolve => setTimeout(resolve, 600));
   const idle = await call('state');
   assert.deepEqual(idle.state, a0.state);
@@ -28,7 +36,18 @@ try {
   await assert.rejects(call('teacher_action'), /Native reference mode required/);
   const actions = Array.from({ length: 10 }, (_, i) => [i < 5 ? 0.04 : -0.02, 0.25]);
   let a = a0;
-  for (const action of actions) a = await call('step', action);
+  let firstActionSky;
+  for (const action of actions) {
+    a = await call('step', action);
+    if (a.state.step_id === 1) {
+      const png = Buffer.from((await call('capture')).png_data_url.split(',')[1], 'base64');
+      await fs.writeFile(`${output}/tv-pod-first-action.png`, png);
+      firstActionSky = await skyMean(png);
+    }
+  }
+  assert(Math.max(...initialSky.map((value, i) => Math.abs(value - firstActionSky[i]))) < 15,
+    'Initial sky changed abruptly at the first action');
+  assert.deepEqual(a.info.fidelity.sky, a0.info.fidelity.sky);
   assert.equal(a.state.tick, 200); assert.equal(a.info.native_physics_ticks, 200);
   assert.equal(a.info.native_physics_time_ms, 400);
   await call('camera', 'chase'); await call('capture'); await call('camera', 'tv_pod');
@@ -48,6 +67,7 @@ try {
   assert.deepEqual(physical(teacherStep), physical(actorStep));
   assert.equal(online.length, 0);
   const report = { passed: true, reset: a0.state, camera: a0.info.camera, fidelity: a0.info.fidelity,
+    sky_rgb_mean: { initial: initialSky, first_action: firstActionSky, maximum_allowed_channel_change: 15 },
     idle_ms: 600, repeat_actions: actions.length, teacher_action: t1, teacher_same_action_identical: true,
     final: a.state, online_requests: online, page_errors: errors };
   await fs.writeFile(`${output}/report.json`, JSON.stringify(report, null, 2));

@@ -27,6 +27,8 @@ Each response contains `state`, `reward`, `terminated`, `truncated`, `info` and 
 
 The fixed policy camera is the original `tv_pod` camera. `api.camera('chase')` is available for a spectator still. It does not advance physics. Restore `api.camera('tv_pod')` before another step. The model must use only the declared image and onboard speed/yaw-rate values. Track position, route progress, setup details and other privileged `info` fields are for the evaluator and data audit.
 
+Research readiness also waits for the original physical atmosphere precompute and blue-noise asset. High graphics is applied before this wait. No episode starts with the classic sky while these resources load. The research cloud seed is fixed at `0`, including after weather/reset updates; normal play keeps its existing seed behavior. `info.fidelity.sky` records the measured readiness and seed. Pixel identity across GPU backends is not claimed.
+
 The profile uses High graphics with adaptation off, full realism, default vehicle chassis and tyre setups, automatic gears/clutch, semi-pro aids, and no gamepad steering aid or automatic overtake. Racing-line display is off. `info.fidelity` records the measured loaded meshes, fallback state, GPU renderer, canvas dimensions, actual graphics plan and car setup. A deployment must reject software rendering or a fallback scene before collecting data.
 
 ## Native reference controller

@@ -965,7 +965,9 @@ export class DriveSession {
       setSettings((prev) => ({ ...prev, audio: { ...prev.audio, muted: !prev.audio.muted } }));
     };
     /** The player's preferences (applySettings), and what the frame loop derives from them: the saved ones at first */
-    let settings: PlayerSettings = initialSettings;
+    // Start the original High sky pipeline before research readiness, not only after reset.
+    let settings: PlayerSettings = researchMode ? { ...initialSettings,
+      graphics: { ...initialSettings.graphics, quality: 'high', autoQuality: false, renderScale: 1 } } : initialSettings;
     let raceOverride: RaceOverride | null = null;
     const raceSetupNow = (): RaceSetup => raceOverride?.setup ?? settings.race;
     const aiSkillNow = (): number => raceOverride?.skill ?? settings.aiSkill;
@@ -2061,6 +2063,8 @@ export class DriveSession {
     setDriverBodyShown(settings.graphics.driverBody);
     this.applySettings = (next) => {
       if (researchActive) return;
+      if (researchMode) next = { ...next,
+        graphics: { ...next.graphics, quality: 'high', autoQuality: false, renderScale: 1 } };
       const prev = settings;
       if (disposed || next === prev) return;
       settings = next;
@@ -3217,7 +3221,8 @@ export class DriveSession {
     // Each session's clouds come from a seed of their own, new whenever the weather's conditions change. Only the look
     // depends on it, so it stays on this client. `?cloudseed=N` fixes it (and logs the cloud types each one picks)
     const cloudSeedParam = new URLSearchParams(window.location.search).get("cloudseed");
-    const fixedCloudSeed = cloudSeedParam !== null && Number.isFinite(Number(cloudSeedParam)) ? Math.floor(Number(cloudSeedParam)) : null;
+    const fixedCloudSeed = researchMode ? 0
+      : cloudSeedParam !== null && Number.isFinite(Number(cloudSeedParam)) ? Math.floor(Number(cloudSeedParam)) : null;
     let cloudConditions: SessionConditions | null = null;
     if (cloudSeedParam !== null) {
       (window as unknown as { __lcCloudSeed?: (seed: number) => string[] }).__lcCloudSeed = (seed) => {
@@ -5642,9 +5647,13 @@ export class DriveSession {
             realism: settings.realism, tireCompound: physics.tireCompound, tyreSetup: physics.getTyreSetup(),
             chassisSetup: this.snapshot.chassisSetup, fuelKg: physics.telemetry.fuelKg, inputDevice: settings.device },
           racing_line_visible: builtCircuit.racingLineMesh.visible,
+          sky: { physical_sky_exists: Boolean(env.physicalSky), atmosphere_ready: env.physicalSky?.ready === true,
+            blue_noise_ready: env.physicalSky?.blueNoiseReady === true,
+            physical_sky_showing: env.physicalSky?.showing === true, cloud_seed: fixedCloudSeed },
           webgl_renderer: rendererName(renderer.getContext()),
         }),
         ready: () => this.snapshot.assetsReady && Boolean(trackRoot) && Boolean(carRig.getLc26Body())
+          && env.physicalSky?.resourcesReady === true && env.physicalSky.showing
           && scene.getObjectByName('FallbackProceduralGroup')?.visible === false
           && (scene.getObjectByName('CircuitGlbGroup')?.children.length ?? 0) > 0
           && !gpuLost && !assetProgress.get().tasks.some(task => task.status === 'failed'),
@@ -5662,7 +5671,7 @@ export class DriveSession {
           researchLap = null;
           trackEnv.setConditions({ ...DEFAULT_SESSION_CONDITIONS, seed, timeScale: 0 });
           trackEnv.setSimRealism(FULL_REALISM);
-          env.setCloudSeed(seed);
+          env.setCloudSeed(fixedCloudSeed ?? seed);
           settings = { ...settings, device: 'keyboard', camera: 'tv_pod', cameraNudges: {}, cockpitFovDeg: null,
             mouseSteer: false, realism: 'full', practiceDamage: 'off', racingLine: false, gamepadAssist: false,
             assistPreset: 'semi_pro', autoGearbox: true, autoClutch: true, autoOvertake: false,
