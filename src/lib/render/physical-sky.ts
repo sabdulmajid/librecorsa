@@ -458,6 +458,11 @@ export class PhysicalSky {
   /** The atmosphere's lookup tables are ready (until then the sky renders black: keep the classic sky up) */
   ready = false;
 
+  /** The original blue-noise volume has loaded; research capture must not race this asynchronous fetch. */
+  get blueNoiseReady(): boolean { return this.stbn !== null; }
+  /** Both asynchronous resources needed by the complete physical sky are ready. */
+  get resourcesReady(): boolean { return this.ready && this.blueNoiseReady; }
+
   private readonly generator: PrecomputedTexturesGenerator;
   private readonly worldToECEF = sceneToECEFMatrix();
   private readonly sunECEF = new THREE.Vector3(0, 0, 1);
